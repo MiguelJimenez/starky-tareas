@@ -5,13 +5,14 @@
   const CACHE_KEY = "starky_tareas_pwa_cache_v1";
   const STORAGE_KEY = "starky_kanban_overrides_v1";
   const THEME_KEY = "starky_kanban_theme";
+  const COPY_BTN_LABEL = "📋 Copiar orden para Starky";
 
   const MESES_CORTO = ["", "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
   const COLUMNS = [
-    { key: "urgente", label: "Urgente", dot: "var(--danger)", cls: "col-urg" },
-    { key: "cuanto antes", label: "Cuanto antes", dot: "var(--warn)", cls: "col-pronto" },
-    { key: "trimestre", label: "Trimestre", dot: "var(--indigo)", cls: "col-trim" },
-    { key: "algún día", label: "Algún día", dot: "var(--primary)", cls: "col-algun" }
+    { key: "urgente", slug: "urg", label: "Urgente", dot: "var(--danger)", cls: "col-urg" },
+    { key: "cuanto antes", slug: "pronto", label: "Cuanto antes", dot: "var(--warn)", cls: "col-pronto" },
+    { key: "trimestre", slug: "trim", label: "Trimestre", dot: "var(--indigo)", cls: "col-trim" },
+    { key: "algún día", slug: "algun", label: "Algún día", dot: "var(--primary)", cls: "col-algun" }
   ];
 
   let DATA = null;
@@ -33,6 +34,7 @@
   let lastSyncMs = 0;
   let syncInFlight = false;
   let toastTimer = null;
+  let copyTimer = null;
 
   function esc(str) {
     return String(str || "")
@@ -43,14 +45,9 @@
       .replace(/'/g, "&#39;");
   }
 
-  function escJsAttr(str) {
-    return String(str || "")
-      .replace(/\\/g, "\\\\")
-      .replace(/'/g, "\\'")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function eventElement(target) {
+    if (target instanceof Element) return target;
+    return target && target.parentElement ? target.parentElement : null;
   }
 
   function areaStyle(area) {
@@ -187,7 +184,7 @@
       PROJECTS.slice(0, 3).forEach(p => expandedProjects.add(p.nombre));
     }
 
-    const diasAlerta = DATA.dias_alerta || 7;
+    const diasAlerta = Number(DATA.dias_alerta) || 7;
     const alertBadge = document.getElementById("alert-days-badge");
     if (alertBadge) alertBadge.textContent = `alerta ≤${diasAlerta}d`;
     const kpiLbl = document.getElementById("kpi-alerta-lbl");
@@ -212,10 +209,38 @@
     render();
   }
 
+  function limpiarDomPrivado() {
+    ["view-kanban", "view-proyectos", "view-diario", "view-recurrentes", "view-hechas", "area-filter-bar", "detail-links", "detail-status-actions", "detail-date-actions"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = "";
+    });
+    ["detail-title", "detail-meta", "detail-desc", "detail-path"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = "";
+    });
+    ["cfg-repo", "cfg-token"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    });
+    const cfgFile = document.getElementById("cfg-file");
+    if (cfgFile) cfgFile.value = "tablero-tareas.json";
+    const search = document.getElementById("search-input");
+    if (search) search.value = "";
+  }
+
   function mostrarPantallaVacia() {
     DATA = null;
+    PROJECTS = [];
+    DIARIO = [];
+    RECURRENTES = [];
+    AREA_META = {};
     ALL_ITEMS.clear();
     TASKS.length = 0;
+    expandedProjects.clear();
+    selectedId = null;
+    draggedId = null;
+    limpiarDomPrivado();
+
     const setupEl = document.getElementById("setup-empty");
     const shellEl = document.getElementById("board-shell");
     if (setupEl) setupEl.classList.remove("hidden");
@@ -234,7 +259,7 @@
 
   function inicializarDatos() {
     if (!DATA) return;
-    const diasAlerta = DATA.dias_alerta || 7;
+    const diasAlerta = Number(DATA.dias_alerta) || 7;
     ALL_ITEMS.clear();
     TASKS.length = 0;
 
@@ -295,7 +320,7 @@
     });
 
     RECURRENTES.forEach(r => {
-      const alertaRec = (r.dias_alerta !== undefined && r.dias_alerta !== null) ? r.dias_alerta : diasAlerta;
+      const alertaRec = (r.dias_alerta !== undefined && r.dias_alerta !== null) ? Number(r.dias_alerta) : diasAlerta;
       if (r.id && !ALL_ITEMS.has(r.id)) {
         ALL_ITEMS.set(r.id, {
           id: r.id,
@@ -326,7 +351,7 @@
 
   function recalcularFechasEnVivo() {
     if (!DATA) return;
-    const diasAlerta = DATA.dias_alerta || 7;
+    const diasAlerta = Number(DATA.dias_alerta) || 7;
     const hoy = getHoyLocal();
     const hoyIso = formatIsoLocal(hoy);
     const badgeEl = document.getElementById("live-date-badge");
@@ -356,7 +381,7 @@
 
     ALL_ITEMS.forEach(item => {
       const entry = ov[item.id];
-      const margen = (item.dias_alerta_item !== undefined && item.dias_alerta_item !== null) ? item.dias_alerta_item : diasAlerta;
+      const margen = (item.dias_alerta_item !== undefined && item.dias_alerta_item !== null) ? Number(item.dias_alerta_item) : diasAlerta;
       item.has_override = !!entry;
       const effDate = entry && entry.fecha !== undefined ? entry.fecha : item.base_fecha;
       item.fecha_vencimiento = effDate;
@@ -413,7 +438,7 @@
 
     RECURRENTES.forEach(r => {
       const m = r.id ? ALL_ITEMS.get(r.id) : null;
-      const alertaRec = (r.dias_alerta !== undefined && r.dias_alerta !== null) ? r.dias_alerta : diasAlerta;
+      const alertaRec = (r.dias_alerta !== undefined && r.dias_alerta !== null) ? Number(r.dias_alerta) : diasAlerta;
       if (m) {
         r.fecha_iso = m.fecha_vencimiento;
         r.dias_restantes = m.dias_restantes;
@@ -476,8 +501,8 @@
     const dias = modo === "manana" ? 1 : (modo === "semana" ? 7 : 30);
     const target = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() + dias);
     const margen = (item.dias_alerta_item !== undefined && item.dias_alerta_item !== null)
-      ? item.dias_alerta_item
-      : ((DATA && DATA.dias_alerta) || 7);
+      ? Number(item.dias_alerta_item)
+      : ((DATA && Number(DATA.dias_alerta)) || 7);
     const destStatus = dias <= margen
       ? "cuanto antes"
       : (item.origen_tipo === "recurrente" ? "algún día" : (modo === "mes" ? "trimestre" : "algún día"));
@@ -502,7 +527,7 @@
     render();
   }
 
-  function copiarCambiosParaStarky() {
+  async function copiarCambiosParaStarky() {
     const ov = loadOverrides();
     const ids = Object.keys(ov);
     if (!ids.length) return;
@@ -525,15 +550,22 @@
       lineas.push(`- ${partes.join(" y ")}: "${e.titulo}" (${e.ruta_relativa})`);
     });
     const texto = lineas.join("\n");
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(texto).catch(() => {});
-    }
     const btn = document.getElementById("btn-copy-starky");
-    if (btn) {
-      const old = btn.textContent;
-      btn.textContent = "✅ ¡Copiado! Pégalo en Telegram o el chat";
-      setTimeout(() => { btn.textContent = old; }, 2600);
+    let copiado = false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(texto);
+        copiado = true;
+      } catch (_err) {
+        copiado = false;
+      }
     }
+    if (btn) {
+      btn.textContent = copiado ? "✅ ¡Copiado! Pégalo en Telegram o el chat" : "⚠️ No se pudo copiar (permiso portapapeles)";
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { btn.textContent = COPY_BTN_LABEL; }, 2600);
+    }
+    if (!copiado) showToast("⚠️ El navegador bloqueó el portapapeles", "err");
   }
 
   function setTab(tab) {
@@ -545,9 +577,7 @@
       if (view) view.classList.toggle("hidden", t !== tab);
     });
     const toolbar = document.getElementById("kanban-toolbar");
-    const mobNav = document.getElementById("mobile-col-nav");
     if (toolbar) toolbar.classList.toggle("hidden", tab !== "kanban");
-    if (mobNav) mobNav.classList.toggle("hidden", tab !== "kanban");
     render();
   }
 
@@ -564,21 +594,6 @@
   function onDragStart(ev, id) {
     draggedId = id;
     if (ev.dataTransfer) ev.dataTransfer.setData("text/plain", id);
-  }
-  function onDragOver(ev) {
-    ev.preventDefault();
-    ev.currentTarget.classList.add("drag-over");
-  }
-  function onDragLeave(ev) {
-    ev.currentTarget.classList.remove("drag-over");
-  }
-  function onDrop(ev, colKey) {
-    ev.preventDefault();
-    ev.currentTarget.classList.remove("drag-over");
-    const id = draggedId || (ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : "");
-    const item = id ? ALL_ITEMS.get(id) : null;
-    if (item && item.origen_tipo !== "recurrente") applyOverride(id, { status: colKey });
-    draggedId = null;
   }
 
   function openDetail(id) {
@@ -667,7 +682,7 @@
       .forEach(([area, cnt]) => {
         const meta = areaStyle(area);
         chips.push(
-          `<button type="button" data-area="${esc(area)}" class="flt-btn ${areaFilter === area ? "active" : ""}">${esc(meta.icon)} ${esc(area)} <span class="mono">${cnt}</span></button>`
+          `<button type="button" data-area="${esc(area)}" class="flt-btn ${areaFilter === area ? "active" : ""}">${esc(meta.icon)} ${esc(area)} <span class="mono">${Number(cnt) || 0}</span></button>`
         );
       });
     bar.innerHTML = chips.join("");
@@ -683,11 +698,16 @@
     const expBtn = document.getElementById("btn-expand");
     if (expBtn) expBtn.textContent = expandedAll ? "Modo compacto" : "Ver todas sin scroll";
 
+    const mobNav = document.getElementById("mobile-col-nav");
+    if (mobNav) mobNav.classList.toggle("hidden", currentTab !== "kanban" || originFilter === "hoy");
+
     const activas = TASKS.filter(t => t.status !== "hecha");
-    const urgCount = activas.filter(t => t.status === "urgente").length;
-    const prontoCount = activas.filter(t => t.status === "cuanto antes").length;
-    const trimCount = activas.filter(t => t.status === "trimestre").length;
-    const algunCount = activas.filter(t => t.status === "algún día").length;
+    const countsByCol = {
+      urgente: activas.filter(t => t.status === "urgente").length,
+      "cuanto antes": activas.filter(t => t.status === "cuanto antes").length,
+      trimestre: activas.filter(t => t.status === "trimestre").length,
+      "algún día": activas.filter(t => t.status === "algún día").length
+    };
     const hoyCount = activas.filter(esHoyOVencida).length;
     const hechasList = Array.from(ALL_ITEMS.values()).filter(t => t.status === "hecha");
     const openProj = PROJECTS.reduce((acc, p) => acc + (p.tareas || []).filter(t => !t.hecha_local).length, 0);
@@ -700,19 +720,17 @@
     document.getElementById("badge-hechas").textContent = hechasList.length;
     document.getElementById("count-hoy").textContent = hoyCount;
 
-    ["urgente", "cuanto antes", "trimestre", "algún día"].forEach(k => {
-      const el = document.getElementById("mcol-" + k);
-      if (el) el.classList.toggle("active", k === mobileCol);
+    COLUMNS.forEach(c => {
+      const btn = document.getElementById("mcol-" + c.slug);
+      const cnt = document.getElementById("mcount-" + c.slug);
+      if (btn) btn.classList.toggle("active", c.key === mobileCol);
+      if (cnt) cnt.textContent = countsByCol[c.key];
     });
-    document.getElementById("mcount-urgente").textContent = urgCount;
-    document.getElementById("mcount-cuanto antes").textContent = prontoCount;
-    document.getElementById("mcount-trimestre").textContent = trimCount;
-    document.getElementById("mcount-algún día").textContent = algunCount;
 
-    document.getElementById("kpi-urg").textContent = urgCount;
-    document.getElementById("kpi-pronto").textContent = prontoCount;
-    document.getElementById("kpi-trim").textContent = trimCount;
-    document.getElementById("kpi-algun").textContent = algunCount;
+    document.getElementById("kpi-urg").textContent = countsByCol.urgente;
+    document.getElementById("kpi-pronto").textContent = countsByCol["cuanto antes"];
+    document.getElementById("kpi-trim").textContent = countsByCol.trimestre;
+    document.getElementById("kpi-algun").textContent = countsByCol["algún día"];
     document.getElementById("kpi-proj").textContent = `${PROJECTS.length} (${openProj})`;
 
     renderAreaFilters(activas);
@@ -771,10 +789,11 @@
       ? `<div class="empty-box">No hay tareas abiertas en proyectos.</div>`
       : fProjs.map(p => {
           const open = q ? true : expandedProjects.has(p.nombre);
+          const hechasNum = Number(p.hechas) || 0;
           const rows = open
             ? `<div class="proj-items">` + p.tareas.map(t => `<div data-task-id="${esc(t.id)}" class="row-item" style="cursor:pointer"><div class="row-main"><button type="button" data-done-id="${esc(t.id)}" class="chk-btn">✓</button><span style="font-weight:500">${esc(t.titulo)}</span></div><span class="pill mono ${t.en_kanban ? "warn" : ""}">${esc(t.fecha_etiqueta || "sin fecha")}</span></div>`).join("") + `</div>`
             : "";
-          return `<div class="proj-box"><button type="button" data-proj-toggle="${esc(p.nombre)}" class="proj-head"><span>${open ? "▾" : "▸"} ${esc(p.nombre)}</span><span class="mono muted-text">${p.tareas.length} abiertas · ${p.hechas} hechas</span></button>${rows}</div>`;
+          return `<div class="proj-box"><button type="button" data-proj-toggle="${esc(p.nombre)}" class="proj-head"><span>${open ? "▾" : "▸"} ${esc(p.nombre)}</span><span class="mono muted-text">${p.tareas.length} abiertas · ${hechasNum} hechas</span></button>${rows}</div>`;
         }).join("");
 
     const fDiario = DIARIO.filter(d => !d.hecha_local && (!q || d.titulo.toLowerCase().includes(q) || d.diario.includes(q)));
@@ -783,13 +802,14 @@
       : fDiario.map(d => `<div data-task-id="${esc(d.id)}" class="row-item proj-box" style="cursor:pointer"><div class="row-main"><button type="button" data-done-id="${esc(d.id)}" class="chk-btn">✓</button><div class="row-text"><div style="font-weight:600">${esc(d.titulo)}</div><div class="mono muted-text">900 DIARIO/${esc(d.diario)}.md</div></div></div><span class="pill mono ${d.en_kanban ? "warn" : ""}">${esc(d.fecha_etiqueta)}</span></div>`).join("");
 
     const fRec = RECURRENTES.filter(r => !q || r.titulo.toLowerCase().includes(q) || (r.detalle || "").toLowerCase().includes(q) || (r.frecuencia || "").toLowerCase().includes(q) || (r.area || "").toLowerCase().includes(q));
-    const diasAlerta = DATA.dias_alerta || 7;
+    const diasAlerta = Number(DATA.dias_alerta) || 7;
     document.getElementById("view-recurrentes").innerHTML = fRec.length === 0
       ? `<div class="empty-box">Sin hitos recurrentes.</div>`
       : fRec.map(r => {
           const areaPill = pillAreaJS(r.area);
           const reglaPill = r.regla_recurrencia ? `<span class="pill indigo mono">🔁 ${esc(r.regla_recurrencia)}</span>` : "";
-          const avisoPill = (r.dias_alerta !== undefined && r.dias_alerta !== null && r.dias_alerta !== diasAlerta) ? `<span class="pill mono">🔔 ${r.dias_alerta}d</span>` : "";
+          const alertaNum = (r.dias_alerta !== undefined && r.dias_alerta !== null) ? Number(r.dias_alerta) : diasAlerta;
+          const avisoPill = (!Number.isNaN(alertaNum) && alertaNum !== diasAlerta) ? `<span class="pill mono">🔔 ${esc(alertaNum)}d</span>` : "";
           const dateCls = r.dias_restantes !== null && r.dias_restantes <= 0 ? "danger" : (r.en_kanban ? "warn" : "");
           const chkCls = r.hecha_local ? "chk-btn done" : "chk-btn";
           const titCls = r.hecha_local ? "strike" : "";
@@ -912,7 +932,10 @@
 
   function toggleTheme() {
     const root = document.documentElement;
-    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    const explicit = root.getAttribute("data-theme");
+    const prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const currentlyDark = explicit ? explicit === "dark" : prefersDark;
+    const next = currentlyDark ? "light" : "dark";
     root.setAttribute("data-theme", next);
     try { localStorage.setItem(THEME_KEY, next); } catch (_err) {}
   }
@@ -926,9 +949,9 @@
       const btn = document.getElementById("flt-" + k);
       if (btn) btn.addEventListener("click", () => setOriginFilter(k));
     });
-    ["urgente", "cuanto antes", "trimestre", "algún día"].forEach(k => {
-      const btn = document.getElementById("mcol-" + k);
-      if (btn) btn.addEventListener("click", () => setMobileCol(k));
+    COLUMNS.forEach(c => {
+      const btn = document.getElementById("mcol-" + c.slug);
+      if (btn) btn.addEventListener("click", () => setMobileCol(c.key));
     });
 
     document.getElementById("search-input").addEventListener("input", render);
@@ -951,11 +974,13 @@
     });
     document.getElementById("detail-reset-btn").addEventListener("click", resetItemOverride);
     document.getElementById("detail-status-actions").addEventListener("click", ev => {
-      const btn = ev.target.closest("[data-ov-status]");
+      const el = eventElement(ev.target);
+      const btn = el && el.closest("[data-ov-status]");
       if (btn && selectedId) applyOverride(selectedId, { status: btn.getAttribute("data-ov-status") });
     });
     document.getElementById("detail-date-actions").addEventListener("click", ev => {
-      const btn = ev.target.closest("[data-aplazar]");
+      const el = eventElement(ev.target);
+      const btn = el && el.closest("[data-aplazar]");
       if (btn && selectedId) aplazarItem(selectedId, btn.getAttribute("data-aplazar"));
     });
 
@@ -981,27 +1006,30 @@
     });
     document.getElementById("btn-logout-wipe").addEventListener("click", cerrarSesionYBorrarTodo);
 
-    document.getElementById("btn-copy-starky").addEventListener("click", copiarCambiosParaStarky);
+    document.getElementById("btn-copy-starky").addEventListener("click", () => { copiarCambiosParaStarky(); });
     document.getElementById("btn-clear-overrides").addEventListener("click", limpiarTodosOverrides);
 
     document.getElementById("area-filter-bar").addEventListener("click", ev => {
-      const btn = ev.target.closest("[data-area]");
+      const el = eventElement(ev.target);
+      const btn = el && el.closest("[data-area]");
       if (btn) setAreaFilter(btn.getAttribute("data-area"));
     });
 
     const boardShell = document.getElementById("board-shell");
     boardShell.addEventListener("click", ev => {
-      const doneBtn = ev.target.closest("[data-done-id]");
+      const el = eventElement(ev.target);
+      if (!el) return;
+      const doneBtn = el.closest("[data-done-id]");
       if (doneBtn) {
         toggleDoneQuick(ev, doneBtn.getAttribute("data-done-id"));
         return;
       }
-      const projBtn = ev.target.closest("[data-proj-toggle]");
+      const projBtn = el.closest("[data-proj-toggle]");
       if (projBtn) {
         toggleProject(projBtn.getAttribute("data-proj-toggle"));
         return;
       }
-      const taskEl = ev.target.closest("[data-task-id]");
+      const taskEl = el.closest("[data-task-id]");
       if (taskEl) {
         openDetail(taskEl.getAttribute("data-task-id"));
       }
@@ -1009,22 +1037,26 @@
 
     const kanbanEl = document.getElementById("view-kanban");
     kanbanEl.addEventListener("dragstart", ev => {
-      const card = ev.target.closest("[data-task-id]");
+      const el = eventElement(ev.target);
+      const card = el && el.closest("[data-task-id]");
       if (card) onDragStart(ev, card.getAttribute("data-task-id"));
     });
     kanbanEl.addEventListener("dragover", ev => {
-      const col = ev.target.closest("[data-drop-col]");
+      const el = eventElement(ev.target);
+      const col = el && el.closest("[data-drop-col]");
       if (col) {
         ev.preventDefault();
         col.classList.add("drag-over");
       }
     });
     kanbanEl.addEventListener("dragleave", ev => {
-      const col = ev.target.closest("[data-drop-col]");
+      const el = eventElement(ev.target);
+      const col = el && el.closest("[data-drop-col]");
       if (col && !col.contains(ev.relatedTarget)) col.classList.remove("drag-over");
     });
     kanbanEl.addEventListener("drop", ev => {
-      const col = ev.target.closest("[data-drop-col]");
+      const el = eventElement(ev.target);
+      const col = el && el.closest("[data-drop-col]");
       if (col) {
         ev.preventDefault();
         col.classList.remove("drag-over");
@@ -1039,8 +1071,14 @@
       if (e.key === "Escape") {
         closeDetail();
         closeSettings();
+        return;
       }
-      if (e.key === "/" && document.activeElement !== document.getElementById("search-input") && document.activeElement.tagName !== "INPUT") {
+      if (e.key === "/") {
+        const active = document.activeElement;
+        const tag = active && active.tagName ? active.tagName.toUpperCase() : "";
+        const modalAbierto = !document.getElementById("detail-backdrop").classList.contains("hidden")
+          || !document.getElementById("settings-backdrop").classList.contains("hidden");
+        if (modalAbierto || tag === "INPUT" || tag === "TEXTAREA" || (active && active.isContentEditable)) return;
         e.preventDefault();
         document.getElementById("search-input").focus();
       }
