@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1d74e8" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Visor privado Kanban instalable (PWA) para escritorio y móvil con caché offline." />
+  <title>Starky Tareas · Kanban</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-gem" aria-hidden="true"></span>
+        <span class="brand-title">Starky Tareas</span>
+        <span id="live-date-badge" class="pill primary mono">—</span>
+        <span id="alert-days-badge" class="pill">alerta &le;7d</span>
+        <span id="sync-status-pill" class="pill mono" title="Estado de sincronización">sin datos</span>
+      </div>
+      <div class="controls">
+        <div class="tabs" role="tablist">
+          <button id="tab-kanban" type="button" class="tab-btn active">Kanban <span id="badge-activas" class="mono">0</span></button>
+          <button id="tab-proyectos" type="button" class="tab-btn">Proyectos <span id="badge-proyectos" class="mono">0</span></button>
+          <button id="tab-diario" type="button" class="tab-btn">Diario <span id="badge-diario" class="mono">0</span></button>
+          <button id="tab-recurrentes" type="button" class="tab-btn">Recurrentes <span id="badge-rec" class="mono">0</span></button>
+          <button id="tab-hechas" type="button" class="tab-btn">Hechas <span id="badge-hechas" class="mono">0</span></button>
+        </div>
+        <input id="search-input" type="search" placeholder="Filtrar (/)" class="search-box" aria-label="Filtrar tareas" />
+        <button id="btn-sync-now" type="button" class="icon-btn" title="Sincronizar ahora desde tu repositorio privado">🔄</button>
+        <button id="btn-settings" type="button" class="icon-btn" title="Configuración privada y conexión">⚙️</button>
+        <button id="theme-btn" type="button" class="icon-btn" title="Cambiar tema claro/oscuro">🌓</button>
+      </div>
+    </header>
+
+    <section id="setup-empty" class="setup-card hidden" aria-live="polite">
+      <div class="setup-icon" aria-hidden="true">🔐</div>
+      <h2>Visor privado sin datos cargados</h2>
+      <p>
+        Esta aplicación pública es solo el <strong>cascarón vacío</strong>: no contiene ni almacena ninguna tarea en internet.
+        Conecta tu repositorio privado de GitHub con un token de solo lectura o importa tu archivo <code>tablero-tareas.json</code>.
+      </p>
+      <div class="setup-actions">
+        <button id="btn-setup-connect" type="button" class="btn-primary">🔐 Conectar repositorio privado</button>
+        <button id="btn-setup-import" type="button" class="icon-btn">📂 Importar tablero-tareas.json</button>
+      </div>
+      <p class="setup-note">
+        Tu token y la copia offline solo se guardan en este navegador. Puedes borrarlos en 1 toque desde ⚙️ Ajustes.
+      </p>
+    </section>
+
+    <div id="board-shell" class="board-shell hidden">
+      <div class="kpi-grid">
+        <div class="kpi-card"><span class="kpi-label">🔴 Urgentes (Hoy / Vencidas)</span><span id="kpi-urg" class="kpi-val mono kpi-danger">0</span></div>
+        <div class="kpi-card"><span class="kpi-label">🟡 Cuanto antes (<span id="kpi-alerta-lbl">&le;7d</span>)</span><span id="kpi-pronto" class="kpi-val mono kpi-warn">0</span></div>
+        <div class="kpi-card"><span class="kpi-label">🟣 Trimestre</span><span id="kpi-trim" class="kpi-val mono kpi-indigo">0</span></div>
+        <div class="kpi-card"><span class="kpi-label">🔵 Algún día</span><span id="kpi-algun" class="kpi-val mono kpi-primary">0</span></div>
+        <div class="kpi-card"><span class="kpi-label">📁 Proyectos activos</span><span id="kpi-proj" class="kpi-val mono">0 (0)</span></div>
+      </div>
+
+      <div id="kanban-toolbar" class="toolbar-wrap">
+        <div class="toolbar">
+          <div class="flt-group">
+            <button id="flt-hoy" type="button" class="flt-btn hoy-btn">⚡ Hoy + Vencidas <span id="count-hoy" class="mono">0</span></button>
+            <button id="flt-all" type="button" class="flt-btn active">Todo</button>
+            <button id="flt-personal" type="button" class="flt-btn">Personales</button>
+            <button id="flt-proyecto" type="button" class="flt-btn">Proyectos</button>
+            <button id="flt-diario" type="button" class="flt-btn">Diario</button>
+            <button id="flt-recurrente" type="button" class="flt-btn">🔁 Recurrentes</button>
+          </div>
+          <button id="btn-expand" type="button" class="icon-btn">Modo compacto</button>
+        </div>
+        <div id="area-filter-bar" class="area-bar"></div>
+      </div>
+
+      <div id="mobile-col-nav" class="mobile-col-nav">
+        <button id="mcol-urgente" type="button" class="mcol-btn active">🔴 Urg <span id="mcount-urgente" class="mono">0</span></button>
+        <button id="mcol-cuanto antes" type="button" class="mcol-btn">🟡 Pronto <span id="mcount-cuanto antes" class="mono">0</span></button>
+        <button id="mcol-trimestre" type="button" class="mcol-btn">🟣 Trim <span id="mcount-trimestre" class="mono">0</span></button>
+        <button id="mcol-algún día" type="button" class="mcol-btn">🔵 Algún <span id="mcount-algún día" class="mono">0</span></button>
+      </div>
+
+      <main id="view-kanban" class="kanban-grid"></main>
+      <section id="view-proyectos" class="list-view hidden"></section>
+      <section id="view-diario" class="list-view hidden"></section>
+      <section id="view-recurrentes" class="list-view hidden"></section>
+      <section id="view-hechas" class="list-view hidden"></section>
+    </div>
+  </div>
+
+  <!-- Modal detalle de tarea -->
+  <div id="detail-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+      <div class="modal-head">
+        <div>
+          <div id="detail-title" class="detail-title"></div>
+          <div id="detail-meta" class="mono muted-line"></div>
+        </div>
+        <button id="btn-close-detail" type="button" class="icon-btn">✕ Cerrar</button>
+      </div>
+      <p id="detail-desc" class="detail-desc"></p>
+      <div id="detail-links" class="links-wrap"></div>
+      <div class="modal-section">
+        <div class="sec-label">Estado / Columna (guardado temporal en este navegador):</div>
+        <div id="detail-status-actions" class="action-grid"></div>
+        <div class="sec-label sec-label-sp">Aplazar fecha rápidamente:</div>
+        <div id="detail-date-actions" class="action-grid"></div>
+      </div>
+      <div class="modal-foot">
+        <span id="detail-path" class="mono muted-text"></span>
+        <button id="detail-reset-btn" type="button" class="icon-btn hidden">↺ Deshacer cambio local</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal configuración y privacidad -->
+  <div id="settings-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-head">
+        <div>
+          <div id="settings-title" class="detail-title">⚙️ Sincronización privada y datos</div>
+          <div id="settings-subtitle" class="mono muted-line">Los datos nunca se suben al sitio público</div>
+        </div>
+        <button id="btn-close-settings" type="button" class="icon-btn">✕ Cerrar</button>
+      </div>
+
+      <form id="settings-form" class="settings-form" autocomplete="off">
+        <label class="field">
+          <span>Repositorio privado de GitHub (<code>usuario/repo</code>)</span>
+          <input id="cfg-repo" type="text" placeholder="usuario/mi-repo-privado" spellcheck="false" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Ruta del archivo JSON</span>
+          <input id="cfg-file" type="text" placeholder="tablero-tareas.json" value="tablero-tareas.json" spellcheck="false" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Token personal de solo lectura (Fine-grained PAT)</span>
+          <input id="cfg-token" type="password" placeholder="github_pat_..." spellcheck="false" autocomplete="new-password" />
+          <small class="field-hint">Solo necesita permiso <strong>Contents: Read-only</strong> sobre ese único repositorio privado.</small>
+        </label>
+        <div class="settings-actions">
+          <button id="btn-save-sync" type="submit" class="btn-primary">💾 Guardar y sincronizar</button>
+          <button id="btn-settings-sync" type="button" class="icon-btn">🔄 Probar ahora</button>
+        </div>
+        <div id="settings-feedback" class="settings-feedback hidden" role="status"></div>
+      </form>
+
+      <div class="modal-section">
+        <div class="sec-label">Alternativa sin token (importación manual):</div>
+        <div class="settings-actions">
+          <button id="btn-import-json" type="button" class="icon-btn">📂 Importar tablero-tareas.json local</button>
+          <input id="file-json-input" type="file" accept=".json,application/json" class="hidden" />
+        </div>
+      </div>
+
+      <div class="modal-section danger-zone">
+        <div class="sec-label">Privacidad en este dispositivo:</div>
+        <div class="settings-actions">
+          <button id="btn-logout-wipe" type="button" class="icon-btn danger-btn">🔒 Cerrar sesión y borrar datos locales</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Barra de cambios locales -->
+  <div id="sync-bar" class="sync-bar hidden">
+    <div class="sync-bar-info">
+      <span class="pill primary" id="sync-count-badge">0 cambios</span>
+      <span class="sync-bar-txt">Guardados en este navegador (cópialos para actualizar tu vault)</span>
+    </div>
+    <div class="sync-bar-btns">
+      <button id="btn-copy-starky" type="button" class="btn-primary">📋 Copiar orden para Starky</button>
+      <button id="btn-clear-overrides" type="button" class="icon-btn" title="Borrar cambios temporales del visor">↺ Restaurar</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
