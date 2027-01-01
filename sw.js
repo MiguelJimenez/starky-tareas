@@ -1,8 +1,9 @@
-const CACHE_NAME = "starky-tareas-shell-v2";
+const CACHE_NAME = "starky-tareas-shell-v3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
+  "./sync-inbox.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icon.svg",
