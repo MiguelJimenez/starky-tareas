@@ -5,7 +5,9 @@
   const CACHE_KEY = "starky_tareas_pwa_cache_v1";
   const STORAGE_KEY = "starky_kanban_overrides_v1";
   const THEME_KEY = "starky_kanban_theme";
-  const COPY_BTN_LABEL = "📋 Copiar orden para Starky";
+  const COPY_BTN_LABEL = "📋 Copiar orden";
+  const SEND_BTN_LABEL = "🚀 Enviar a Starky";
+  const POLL_DELAYS_MS = [45000, 105000, 165000];
 
   const MESES_CORTO = ["", "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
   const COLUMNS = [
@@ -32,9 +34,40 @@
   let selectedId = null;
   let draggedId = null;
   let lastSyncMs = 0;
+  let lastSyncPill = { text: "sin datos", cls: "" };
   let syncInFlight = false;
+  let sendInFlight = false;
   let toastTimer = null;
   let copyTimer = null;
+  let pollTimers = [];
+
+  function getInbox() {
+    return window.StarkyTareasInbox || null;
+  }
+
+  function cancelPollTimers() {
+    pollTimers.forEach(t => clearTimeout(t));
+    pollTimers = [];
+  }
+
+  function scheduleSyncPolls() {
+    cancelPollTimers();
+    const inbox = getInbox();
+    if (!inbox || inbox.getQueueCounts().sent === 0) return;
+    POLL_DELAYS_MS.forEach(delay => {
+      const tid = setTimeout(() => {
+        const cur = getInbox();
+        if (!cur || cur.getQueueCounts().sent === 0) {
+          cancelPollTimers();
+          return;
+        }
+        if (document.visibilityState === "visible" && navigator.onLine) {
+          sincronizarDesdeGitHub({ silencioso: true });
+        }
+      }, delay);
+      pollTimers.push(tid);
+    });
+  }
 
   function esc(str) {
     return String(str || "")
@@ -80,18 +113,19 @@
     return new Date(n.getFullYear(), n.getMonth(), n.getDate());
   }
 
-  function formatearFechaCortaJS(iso, hoy) {
+  function formatearFechaCortaJS(iso, hoy, margenAlerta) {
     const d = parseIsoLocal(iso);
     if (!d) return { etiqueta: "", alerta: false, diff: null };
+    const margen = (margenAlerta !== undefined && margenAlerta !== null) ? Number(margenAlerta) : 7;
     const diff = Math.round((d.getTime() - hoy.getTime()) / 86400000);
     const corto = `${String(d.getDate()).padStart(2, "0")} ${MESES_CORTO[d.getMonth() + 1]}`;
     if (diff < 0) return { etiqueta: `Vencida (${corto})`, alerta: true, diff };
     if (diff === 0) return { etiqueta: `Hoy · ${corto}`, alerta: true, diff };
-    if (diff === 1) return { etiqueta: `Mañana · ${corto}`, alerta: true, diff };
-    if (diff <= 7) return { etiqueta: `En ${diff} días · ${corto}`, alerta: true, diff };
+    if (diff === 1) return { etiqueta: `Mañana · ${corto}`, alerta: diff <= margen, diff };
+    if (diff <= 7) return { etiqueta: `En ${diff} días · ${corto}`, alerta: diff <= margen, diff };
     return {
       etiqueta: d.getFullYear() !== hoy.getFullYear() ? `${corto} ${d.getFullYear()}` : corto,
-      alerta: false,
+      alerta: diff <= margen,
       diff
     };
   }
@@ -197,14 +231,28 @@
 
     const gen = DATA.generado_en || DATA.fecha_referencia || "";
     if (meta && meta.offline) {
-      actualizarPillSync(`offline · ${gen}`, "warn");
+      lastSyncPill = { text: `offline · ${gen}`, cls: "warn" };
     } else if (meta && meta.source === "archivo") {
-      actualizarPillSync(`local · ${gen}`, "primary");
+      lastSyncPill = { text: `local · ${gen}`, cls: "primary" };
     } else {
-      actualizarPillSync(`sync · ${gen}`, "ok");
+      lastSyncPill = { text: `sync · ${gen}`, cls: "ok" };
     }
+    actualizarPillSync(lastSyncPill.text, lastSyncPill.cls);
 
     inicializarDatos();
+    const inbox = getInbox();
+    if (inbox && meta && meta.source === "github" && !meta.offline) {
+      const rec = inbox.reconcileQueue(datos, ALL_ITEMS);
+      if (rec.confirmedCount > 0) {
+        showToast("✅ Cambios aplicados y sincronizados en Starky", "ok");
+      }
+      if (rec.expiredCount > 0) {
+        showToast("⚠️ Un envío superó 10 min sin confirmación del VPS; revisa el estado de la tarea", "err");
+      }
+      if (rec.pendingSentCount === 0) {
+        cancelPollTimers();
+      }
+    }
     recalcularFechasEnVivo();
     render();
   }
@@ -218,7 +266,7 @@
       const el = document.getElementById(id);
       if (el) el.textContent = "";
     });
-    ["cfg-repo", "cfg-token"].forEach(id => {
+    ["cfg-repo", "cfg-token", "detail-note-input"].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.value = "";
     });
@@ -369,27 +417,47 @@
         }
         return;
       }
+      const hasNota = Boolean(entry.nota && String(entry.nota).trim());
       const sameStatus = !entry.status || entry.status === item.base_status;
       const sameDate = entry.fecha === undefined || entry.fecha === item.base_fecha;
       const recAvanzada = item.origen_tipo === "recurrente" && entry.status === "hecha" && entry.base_fecha && item.base_fecha !== entry.base_fecha;
-      if (item.base_status === "hecha" || recAvanzada || (sameStatus && sameDate)) {
+      const yaHechaIgual = item.base_status === "hecha" && (!entry.status || entry.status === "hecha") && !hasNota && sameDate;
+      if (yaHechaIgual || recAvanzada || (!hasNota && sameStatus && sameDate)) {
         delete ov[id];
         ovChanged = true;
       }
     });
     if (ovChanged) saveOverrides(ov);
 
+    // Capas en orden determinista: DATA < sync_queue (antiguo->nuevo) < overrides (borrador)
+    const queueLayers = new Map();
+    const inbox = getInbox();
+    if (inbox) {
+      inbox.loadQueue().forEach(qEntry => {
+        if (!qEntry || !qEntry.items) return;
+        const st = qEntry.state === "queued" ? "queued" : "sent";
+        Object.entries(qEntry.items).forEach(([id, entry]) => {
+          const prev = queueLayers.get(id) || {};
+          queueLayers.set(id, { ...prev, ...entry, _sync_state: st });
+        });
+      });
+    }
+
     ALL_ITEMS.forEach(item => {
-      const entry = ov[item.id];
+      const qEntry = queueLayers.get(item.id);
+      const ovEntry = ov[item.id];
+      const entry = ovEntry ? { ...(qEntry || {}), ...ovEntry } : qEntry;
       const margen = (item.dias_alerta_item !== undefined && item.dias_alerta_item !== null) ? Number(item.dias_alerta_item) : diasAlerta;
-      item.has_override = !!entry;
+      item.has_override = Boolean(ovEntry);
+      item.sync_state = ovEntry ? "local" : (qEntry ? qEntry._sync_state : "");
+      item.local_nota = (entry && entry.nota) ? String(entry.nota).trim() : "";
       const effDate = entry && entry.fecha !== undefined ? entry.fecha : item.base_fecha;
       item.fecha_vencimiento = effDate;
       if (effDate) {
-        const info = formatearFechaCortaJS(effDate, hoy);
+        const info = formatearFechaCortaJS(effDate, hoy, margen);
         item.dias_restantes = info.diff;
         item.fecha_etiqueta = info.etiqueta;
-        item.alerta = info.alerta || (info.diff !== null && info.diff <= margen);
+        item.alerta = info.alerta;
       } else {
         item.dias_restantes = null;
         item.fecha_etiqueta = "";
@@ -397,13 +465,15 @@
       }
       if (entry && entry.status) {
         item.status = entry.status;
+      } else if (item.origen_tipo !== "personal" && !effDate) {
+        item.status = "algún día";
       } else if (item.origen_tipo === "recurrente" && item.dias_restantes !== null && item.dias_restantes <= margen) {
         item.status = item.dias_restantes <= 0 ? "urgente" : "cuanto antes";
       } else {
         item.status = calcularStatusEfectivoJS(item.base_status, item.dias_restantes);
       }
       if (item.solo_tab_origen) {
-        const entra = (item.dias_restantes !== null && item.dias_restantes <= margen) || !!entry;
+        const entra = (item.dias_restantes !== null && item.dias_restantes <= margen) || Boolean(entry && entry.status === "hecha");
         const idx = TASKS.findIndex(t => t.id === item.id);
         if (entra && idx === -1) {
           if (!entry) item.status = item.dias_restantes <= 0 ? "urgente" : "cuanto antes";
@@ -446,16 +516,24 @@
         r.en_kanban = m.dias_restantes !== null && m.dias_restantes <= alertaRec;
         r.hecha_local = m.status === "hecha";
       } else if (r.fecha_iso) {
-        const info = formatearFechaCortaJS(r.fecha_iso, hoy);
+        const info = formatearFechaCortaJS(r.fecha_iso, hoy, alertaRec);
         r.dias_restantes = info.diff;
         r.fecha_etiqueta = info.etiqueta;
       }
     });
   }
 
+  function isItemInFlight(item) {
+    return Boolean(item && (item.sync_state === "sent" || item.sync_state === "queued"));
+  }
+
   function applyOverride(id, changes) {
     const item = ALL_ITEMS.get(id);
     if (!item) return;
+    if (isItemInFlight(item)) {
+      showToast("⏳ Esta tarea ya está en camino a Starky; espera confirmación (~2 min)", "ok");
+      return;
+    }
     const ov = loadOverrides();
     ov[id] = {
       ...(ov[id] || {
@@ -477,6 +555,10 @@
     event.stopPropagation();
     const item = ALL_ITEMS.get(id);
     if (!item) return;
+    if (isItemInFlight(item)) {
+      showToast("⏳ Cambio ya enviado a Starky; sincronizando (~2 min)", "ok");
+      return;
+    }
     if (item.status === "hecha") {
       const ov = loadOverrides();
       delete ov[id];
@@ -492,21 +574,61 @@
   function aplazarItem(id, modo) {
     const item = ALL_ITEMS.get(id);
     if (!item) return;
+    if (isItemInFlight(item)) {
+      showToast("⏳ Esta tarea ya está en camino a Starky; espera confirmación (~2 min)", "ok");
+      return;
+    }
     const hoy = getHoyLocal();
     if (modo === "sin_fecha") {
       if (item.origen_tipo === "recurrente") return;
+      if (item.origen_tipo !== "personal") {
+        const ov = loadOverrides();
+        if (ov[id]) { delete ov[id].status; saveOverrides(ov); }
+        applyOverride(id, { fecha: "" });
+        return;
+      }
       applyOverride(id, { fecha: "", status: "algún día" });
       return;
     }
     const dias = modo === "manana" ? 1 : (modo === "semana" ? 7 : 30);
     const target = new Date(hoy.getFullYear(), hoy.getMonth(), hoy.getDate() + dias);
+    const isoTarget = formatIsoLocal(target);
+    if (item.origen_tipo !== "personal") {
+      const ov = loadOverrides();
+      if (ov[id]) { delete ov[id].status; saveOverrides(ov); }
+      applyOverride(id, { fecha: isoTarget });
+      return;
+    }
     const margen = (item.dias_alerta_item !== undefined && item.dias_alerta_item !== null)
       ? Number(item.dias_alerta_item)
       : ((DATA && Number(DATA.dias_alerta)) || 7);
-    const destStatus = dias <= margen
-      ? "cuanto antes"
-      : (item.origen_tipo === "recurrente" ? "algún día" : (modo === "mes" ? "trimestre" : "algún día"));
-    applyOverride(id, { fecha: formatIsoLocal(target), status: destStatus });
+    const destStatus = dias <= margen ? "cuanto antes" : (modo === "mes" ? "trimestre" : "algún día");
+    applyOverride(id, { fecha: isoTarget, status: destStatus });
+  }
+
+  function guardarNotaDetalle() {
+    if (!selectedId) return;
+    const item = ALL_ITEMS.get(selectedId);
+    if (!item || item.origen_tipo !== "personal") return;
+    if (isItemInFlight(item)) {
+      showToast("⏳ Esta tarea ya está en camino a Starky; espera confirmación (~2 min)", "ok");
+      return;
+    }
+    const inp = document.getElementById("detail-note-input");
+    const nota = inp ? inp.value.trim().slice(0, 500) : "";
+    if (!nota) {
+      const ov = loadOverrides();
+      if (ov[selectedId]) {
+        delete ov[selectedId].nota;
+        saveOverrides(ov);
+        recalcularFechasEnVivo();
+        render();
+        openDetail(selectedId);
+      }
+      return;
+    }
+    applyOverride(selectedId, { nota });
+    showToast("📝 Nota guardada en el cambio local", "ok");
   }
 
   function resetItemOverride() {
@@ -520,11 +642,100 @@
   }
 
   function limpiarTodosOverrides() {
-    saveOverrides({});
+    const ovCount = Object.keys(loadOverrides()).length;
+    if (ovCount > 0) {
+      saveOverrides({});
+    } else {
+      const inbox = getInbox();
+      if (inbox) inbox.discardQueuedOnly();
+    }
     inicializarDatos();
     recalcularFechasEnVivo();
     closeDetail();
     render();
+  }
+
+  async function enviarCambiosAStarky() {
+    const inbox = getInbox();
+    if (!inbox || sendInFlight) return;
+    const ov = loadOverrides();
+    if (!Object.keys(ov).length) return;
+
+    const cfg = loadCfg();
+    if (!cfg.repo || !cfg.token) {
+      openSettings();
+      setSettingsFeedback("Configura tu repositorio privado y token con permiso Contents: Read and write para enviar directo.", "err");
+      return;
+    }
+
+    sendInFlight = true;
+    const btn = document.getElementById("btn-send-starky");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ Enviando…";
+    }
+
+    try {
+      const fechaCliente = formatIsoLocal(getHoyLocal());
+      const res = await inbox.enqueueAndSend(cfg, ov, ALL_ITEMS, fechaCliente);
+      if (res.status === "sent") {
+        saveOverrides({});
+        closeDetail();
+        recalcularFechasEnVivo();
+        render();
+        showToast(`🚀 Enviado a Starky (${res.count}) · se aplicará en ≤ 2 min`, "ok");
+        scheduleSyncPolls();
+        if (inbox.getQueueCounts().queued > 0) {
+          reintentarColaPendiente(true);
+        }
+      } else if (res.status === "queued") {
+        saveOverrides({});
+        closeDetail();
+        recalcularFechasEnVivo();
+        render();
+        showToast("📶 Sin conexión: guardado en cola y se enviará al volver la red", "ok");
+      } else if (res.status === "unconfigured") {
+        openSettings();
+        setSettingsFeedback(res.error, "err");
+      } else if (res.status === "error") {
+        showToast(`⚠️ ${res.error}`, "err");
+      }
+    } finally {
+      sendInFlight = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = SEND_BTN_LABEL;
+      }
+    }
+  }
+
+  async function reintentarColaPendiente(silencioso) {
+    const inbox = getInbox();
+    if (!inbox) return;
+    const before = inbox.getQueueCounts();
+    if (before.queued === 0) return;
+
+    const btn = document.getElementById("btn-retry-queue");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ Reintentando…";
+    }
+    try {
+      const res = await inbox.flushQueue(loadCfg());
+      recalcularFechasEnVivo();
+      render();
+      if (res.sent > 0) {
+        showToast(`🚀 Cola enviada a Starky (${res.sent} lote${res.sent === 1 ? "" : "s"}) · ≤ 2 min`, "ok");
+        scheduleSyncPolls();
+      } else if (!silencioso && res.error) {
+        showToast(`⚠️ ${res.error}`, "err");
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "📶 Reintentar cola";
+      }
+    }
   }
 
   async function copiarCambiosParaStarky() {
@@ -537,7 +748,7 @@
       const partes = [];
       if (e.status === "hecha") {
         partes.push(e.origen_tipo === "recurrente" ? "marcar como HECHA (y avanzar al siguiente ciclo)" : "marcar como HECHA");
-      } else if (e.status && e.origen_tipo !== "recurrente") {
+      } else if (e.status && e.origen_tipo === "personal") {
         partes.push(`pasar a "${e.status}"`);
       }
       if (e.fecha !== undefined) {
@@ -547,7 +758,11 @@
             : "quitar fecha de vencimiento"
         );
       }
-      lineas.push(`- ${partes.join(" y ")}: "${e.titulo}" (${e.ruta_relativa})`);
+      if (!partes.length && e.nota) {
+        partes.push("añadir nota de actualización");
+      }
+      const notaTxt = e.nota && String(e.nota).trim() ? ` — Nota: "${String(e.nota).trim()}"` : "";
+      lineas.push(`- ${partes.join(" y ")}: "${e.titulo}" (${e.ruta_relativa})${notaTxt}`);
     });
     const texto = lineas.join("\n");
     const btn = document.getElementById("btn-copy-starky");
@@ -561,7 +776,7 @@
       }
     }
     if (btn) {
-      btn.textContent = copiado ? "✅ ¡Copiado! Pégalo en Telegram o el chat" : "⚠️ No se pudo copiar (permiso portapapeles)";
+      btn.textContent = copiado ? "✅ ¡Copiado!" : "⚠️ Sin permiso portapapeles";
       if (copyTimer) clearTimeout(copyTimer);
       copyTimer = setTimeout(() => { btn.textContent = COPY_BTN_LABEL; }, 2600);
     }
@@ -611,14 +826,16 @@
     document.getElementById("detail-links").innerHTML = pillAreaJS(item.area)
       + (item.enlaces || []).map(l => `<span class="pill">[[${esc(l)}]]</span>`).join("");
 
-    const statusBtns = item.origen_tipo === "recurrente"
-      ? [{ k: "hecha", l: "✅ Completar ciclo actual" }]
-      : [
+    const statusBtns = item.origen_tipo === "personal"
+      ? [
           { k: "urgente", l: "🔴 Urgente" },
           { k: "cuanto antes", l: "🟡 Cuanto antes" },
           { k: "trimestre", l: "🟣 Trimestre" },
           { k: "algún día", l: "🔵 Algún día" },
           { k: "hecha", l: "✅ Completada" }
+        ]
+      : [
+          { k: "hecha", l: item.origen_tipo === "recurrente" ? "✅ Completar ciclo actual" : "✅ Completada" }
         ];
     document.getElementById("detail-status-actions").innerHTML = statusBtns
       .map(b => `<button type="button" data-ov-status="${esc(b.k)}" class="act-btn ${item.status === b.k ? "active" : ""}">${b.l}</button>`)
@@ -630,9 +847,23 @@
     document.getElementById("detail-date-actions").innerHTML = `
       <button type="button" data-aplazar="manana" class="act-btn">⏭️ Mañana (+1d)</button>
       <button type="button" data-aplazar="semana" class="act-btn">📅 En 1 semana (+7d)</button>
-      <button type="button" data-aplazar="mes" class="act-btn">🗓️ Próximo mes${item.origen_tipo === "recurrente" ? " (+30d)" : " (Trimestre)"}</button>
+      <button type="button" data-aplazar="mes" class="act-btn">🗓️ Próximo mes${item.origen_tipo === "personal" ? " (Trimestre)" : " (+30d)"}</button>
       ${sinFechaBtn}
     `;
+
+    const noteWrap = document.getElementById("detail-note-wrap");
+    const noteInput = document.getElementById("detail-note-input");
+    const btnSaveNote = document.getElementById("btn-save-note");
+    if (noteWrap && noteInput) {
+      const esPersonal = item.origen_tipo === "personal";
+      const enVuelo = isItemInFlight(item);
+      noteWrap.classList.toggle("hidden", !esPersonal);
+      if (esPersonal) {
+        noteInput.value = item.local_nota || "";
+        noteInput.disabled = enVuelo;
+        if (btnSaveNote) btnSaveNote.disabled = enVuelo;
+      }
+    }
 
     document.getElementById("detail-reset-btn").classList.toggle("hidden", !item.has_override);
     document.getElementById("detail-backdrop").classList.remove("hidden");
@@ -764,9 +995,13 @@
                   : ""));
             const dateCls = t.dias_restantes !== null && t.dias_restantes <= 0 ? "danger" : (t.alerta ? "warn" : "");
             const datePill = t.fecha_etiqueta ? `<span class="pill mono ${dateCls}">${esc(t.fecha_etiqueta)}</span>` : "";
-            const ovPill = t.has_override ? `<span class="pill primary">⏳ Local</span>` : "";
+            const ovPill = t.sync_state === "local"
+              ? `<span class="pill primary">⏳ Local${t.local_nota ? " 📝" : ""}</span>`
+              : (t.sync_state === "sent"
+                ? `<span class="pill ok">📤 Enviado</span>`
+                : (t.sync_state === "queued" ? `<span class="pill warn">📶 En cola</span>` : ""));
             const resHtml = t.resumen ? `<div class="card-summary">${esc(t.resumen)}</div>` : "";
-            return `<div draggable="${t.origen_tipo === "recurrente" ? "false" : "true"}" data-task-id="${esc(t.id)}" class="task-card ${selectedId === t.id ? "selected" : ""} ${t.has_override ? "has-override" : ""}">
+            return `<div draggable="${t.origen_tipo === "personal" && !isItemInFlight(t) ? "true" : "false"}" data-task-id="${esc(t.id)}" class="task-card ${selectedId === t.id ? "selected" : ""} ${t.sync_state ? "has-override" : ""}">
               <button type="button" data-done-id="${esc(t.id)}" class="chk-btn" title="Marcar completada">✓</button>
               <div class="card-body">
                 <div class="card-title">${esc(t.titulo)}</div>
@@ -821,11 +1056,54 @@
     const fHechas = hechasList.filter(t => !q || t.titulo.toLowerCase().includes(q));
     document.getElementById("view-hechas").innerHTML = fHechas.length === 0
       ? `<div class="empty-box">No hay tareas completadas.</div>`
-      : fHechas.map(t => `<div data-task-id="${esc(t.id)}" class="row-item proj-box" style="cursor:pointer"><div class="row-main"><button type="button" data-done-id="${esc(t.id)}" class="chk-btn done">✓</button><span class="strike">${esc(t.titulo)}</span></div><span class="pill ok mono">${t.has_override ? "⏳ Hecha en visor" : "Hecha · " + esc(t.fecha_etiqueta || t.creada)}</span></div>`).join("");
+      : fHechas.map(t => {
+          const estadoHecha = t.sync_state === "local"
+            ? "⏳ Local"
+            : (t.sync_state === "sent"
+              ? "📤 Enviado"
+              : (t.sync_state === "queued" ? "📶 En cola" : "Hecha · " + esc(t.fecha_etiqueta || t.creada)));
+          return `<div data-task-id="${esc(t.id)}" class="row-item proj-box" style="cursor:pointer"><div class="row-main"><button type="button" data-done-id="${esc(t.id)}" class="chk-btn done">✓</button><span class="strike">${esc(t.titulo)}</span></div><span class="pill ok mono">${estadoHecha}</span></div>`;
+        }).join("");
 
     const ovCount = Object.keys(loadOverrides()).length;
-    document.getElementById("sync-bar").classList.toggle("hidden", ovCount === 0);
-    document.getElementById("sync-count-badge").textContent = `${ovCount} ${ovCount === 1 ? "cambio local" : "cambios locales"}`;
+    const qCounts = getInbox() ? getInbox().getQueueCounts() : { queued: 0, sent: 0, total: 0 };
+    const syncBar = document.getElementById("sync-bar");
+    const badge = document.getElementById("sync-count-badge");
+    const txt = document.getElementById("sync-bar-txt");
+    const btnSend = document.getElementById("btn-send-starky");
+    const btnCopy = document.getElementById("btn-copy-starky");
+    const btnRetry = document.getElementById("btn-retry-queue");
+    const btnClear = document.getElementById("btn-clear-overrides");
+
+    if (ovCount > 0) {
+      syncBar.classList.remove("hidden");
+      badge.textContent = `${ovCount} ${ovCount === 1 ? "cambio local" : "cambios locales"}`;
+      if (txt) txt.textContent = qCounts.queued > 0
+        ? `Listos para enviar (+ ${qCounts.queued} lote en cola offline)`
+        : "Envía directo al VPS (≤ 2 min) o copia para Starky";
+      if (btnSend) btnSend.classList.remove("hidden");
+      if (btnCopy) btnCopy.classList.remove("hidden");
+      if (btnRetry) btnRetry.classList.add("hidden");
+      if (btnClear) btnClear.textContent = "↺ Restaurar";
+    } else if (qCounts.queued > 0) {
+      syncBar.classList.remove("hidden");
+      badge.textContent = `📶 ${qCounts.queued} en cola offline`;
+      if (txt) txt.textContent = "Se enviará automáticamente al volver la conexión";
+      if (btnSend) btnSend.classList.add("hidden");
+      if (btnCopy) btnCopy.classList.add("hidden");
+      if (btnRetry) btnRetry.classList.remove("hidden");
+      if (btnClear) btnClear.textContent = "🗑️ Descartar cola";
+    } else {
+      syncBar.classList.add("hidden");
+    }
+
+    if (qCounts.sent > 0 && DATA) {
+      actualizarPillSync(`📤 enviando (${qCounts.sent}) · ~2m`, "primary");
+    } else if (qCounts.queued > 0 && DATA) {
+      actualizarPillSync(`📶 cola (${qCounts.queued})`, "warn");
+    } else if (DATA) {
+      actualizarPillSync(lastSyncPill.text, lastSyncPill.cls);
+    }
   }
 
   async function sincronizarDesdeGitHub(opts) {
@@ -843,8 +1121,25 @@
     const syncBtn = document.getElementById("btn-sync-now");
     if (syncBtn) syncBtn.classList.add("spinning");
 
-    const repoLimpio = cfg.repo.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
-    const archivoLimpio = cfg.file.replace(/^\/+/, "");
+    const inbox = getInbox();
+    let repoLimpio = cfg.repo.replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+    let archivoLimpio = cfg.file.replace(/^\/+/, "");
+    if (inbox) {
+      const norm = inbox.normalizeAndValidateRepo(cfg.repo);
+      const normFile = inbox.normalizeAndValidateFile(cfg.file);
+      if (!norm.ok || !normFile.ok) {
+        const errMsg = !norm.ok ? norm.error : normFile.error;
+        syncInFlight = false;
+        if (syncBtn) syncBtn.classList.remove("spinning");
+        if (!silencioso) {
+          setSettingsFeedback(errMsg, "err");
+          showToast(`⚠️ ${errMsg}`, "err");
+        }
+        return false;
+      }
+      repoLimpio = norm.repo;
+      archivoLimpio = normFile.file;
+    }
     const url = `https://api.github.com/repos/${repoLimpio}/contents/${archivoLimpio}?t=${Date.now()}`;
 
     try {
@@ -858,7 +1153,7 @@
       });
 
       if (resp.status === 401 || resp.status === 403) {
-        throw new Error("Token inválido o sin permiso Contents: Read-only en ese repositorio.");
+        throw new Error("Token inválido o sin permiso sobre ese repositorio privado.");
       }
       if (resp.status === 404) {
         throw new Error("Repositorio o archivo JSON no encontrado (comprueba usuario/repo y nombre del JSON).");
@@ -919,6 +1214,9 @@
   }
 
   function cerrarSesionYBorrarTodo() {
+    cancelPollTimers();
+    const inbox = getInbox();
+    if (inbox) inbox.clearAllSyncState();
     try {
       localStorage.removeItem(CFG_KEY);
       localStorage.removeItem(CACHE_KEY);
@@ -973,6 +1271,17 @@
       if (ev.target === ev.currentTarget) closeDetail();
     });
     document.getElementById("detail-reset-btn").addEventListener("click", resetItemOverride);
+    const btnSaveNote = document.getElementById("btn-save-note");
+    if (btnSaveNote) btnSaveNote.addEventListener("click", guardarNotaDetalle);
+    const noteInp = document.getElementById("detail-note-input");
+    if (noteInp) {
+      noteInp.addEventListener("keydown", ev => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          guardarNotaDetalle();
+        }
+      });
+    }
     document.getElementById("detail-status-actions").addEventListener("click", ev => {
       const el = eventElement(ev.target);
       const btn = el && el.closest("[data-ov-status]");
@@ -990,22 +1299,42 @@
     });
     document.getElementById("settings-form").addEventListener("submit", async ev => {
       ev.preventDefault();
+      const prevCfg = loadCfg();
       const repo = document.getElementById("cfg-repo").value.trim();
       const file = document.getElementById("cfg-file").value.trim() || "tablero-tareas.json";
       const token = document.getElementById("cfg-token").value.trim();
+      const inbox = getInbox();
+      if (inbox) {
+        inbox.clearVerifiedCache();
+        if (prevCfg.repo && prevCfg.repo !== repo) {
+          cancelPollTimers();
+          inbox.clearQueue();
+        }
+      }
       saveJson(CFG_KEY, { repo, file, token });
       const ok = await sincronizarDesdeGitHub({ silencioso: false });
       if (ok) setTimeout(closeSettings, 650);
     });
     document.getElementById("btn-settings-sync").addEventListener("click", () => {
+      const prevCfg = loadCfg();
       const repo = document.getElementById("cfg-repo").value.trim();
       const file = document.getElementById("cfg-file").value.trim() || "tablero-tareas.json";
       const token = document.getElementById("cfg-token").value.trim();
+      const inbox = getInbox();
+      if (inbox) {
+        inbox.clearVerifiedCache();
+        if (prevCfg.repo && prevCfg.repo !== repo) {
+          cancelPollTimers();
+          inbox.clearQueue();
+        }
+      }
       saveJson(CFG_KEY, { repo, file, token });
       sincronizarDesdeGitHub({ silencioso: false });
     });
     document.getElementById("btn-logout-wipe").addEventListener("click", cerrarSesionYBorrarTodo);
 
+    document.getElementById("btn-send-starky").addEventListener("click", () => { enviarCambiosAStarky(); });
+    document.getElementById("btn-retry-queue").addEventListener("click", () => { reintentarColaPendiente(false); });
     document.getElementById("btn-copy-starky").addEventListener("click", () => { copiarCambiosParaStarky(); });
     document.getElementById("btn-clear-overrides").addEventListener("click", limpiarTodosOverrides);
 
@@ -1062,7 +1391,9 @@
         col.classList.remove("drag-over");
         const id = draggedId || (ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : "");
         const item = id ? ALL_ITEMS.get(id) : null;
-        if (item && item.origen_tipo !== "recurrente") applyOverride(id, { status: col.getAttribute("data-drop-col") });
+        if (item && item.origen_tipo === "personal" && !isItemInFlight(item)) {
+          applyOverride(id, { status: col.getAttribute("data-drop-col") });
+        }
         draggedId = null;
       }
     });
@@ -1084,14 +1415,21 @@
       }
     });
 
+    window.addEventListener("online", () => {
+      reintentarColaPendiente(true);
+    });
+
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         if (DATA) {
           recalcularFechasEnVivo();
           render();
         }
+        reintentarColaPendiente(true);
         const cfg = loadCfg();
-        if (cfg.repo && cfg.token && Date.now() - lastSyncMs > 45000) {
+        const inbox = getInbox();
+        const hasPendingSent = Boolean(inbox && inbox.getQueueCounts().sent > 0);
+        if (cfg.repo && cfg.token && (hasPendingSent || Date.now() - lastSyncMs > 45000)) {
           sincronizarDesdeGitHub({ silencioso: true });
         }
       }
@@ -1122,7 +1460,9 @@
 
     const cfg = loadCfg();
     if (cfg.repo && cfg.token) {
+      reintentarColaPendiente(true);
       sincronizarDesdeGitHub({ silencioso: true });
+      scheduleSyncPolls();
     }
   }
 
