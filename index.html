@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src https://api.github.com; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'none'; object-src 'none'; base-uri 'none'" />
   <meta name="theme-color" content="#1d74e8" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -43,7 +44,7 @@
       <h2>Visor privado sin datos cargados</h2>
       <p>
         Esta aplicación pública es solo el <strong>cascarón vacío</strong>: no contiene ni almacena ninguna tarea en internet.
-        Conecta tu repositorio privado de GitHub con un token de solo lectura o importa tu archivo <code>tablero-tareas.json</code>.
+        Conecta tu repositorio privado de GitHub con un token personal (solo lectura para consultar/copiar, o lectura y escritura para enviar cambios directo) o importa tu archivo <code>tablero-tareas.json</code>.
       </p>
       <div class="setup-actions">
         <button id="btn-setup-connect" type="button" class="btn-primary">🔐 Conectar repositorio privado</button>
@@ -110,6 +111,13 @@
         <div id="detail-status-actions" class="action-grid"></div>
         <div class="sec-label sec-label-sp">Aplazar fecha rápidamente:</div>
         <div id="detail-date-actions" class="action-grid"></div>
+        <div id="detail-note-wrap" class="note-wrap hidden">
+          <label class="sec-label" for="detail-note-input">Nota rápida opcional (solo tareas personales):</label>
+          <div class="note-row">
+            <input id="detail-note-input" type="text" maxlength="500" placeholder="Ej. Gestionado por teléfono, pendiente confirmar…" autocomplete="off" />
+            <button id="btn-save-note" type="button" class="icon-btn">💾 Guardar</button>
+          </div>
+        </div>
       </div>
       <div class="modal-foot">
         <span id="detail-path" class="mono muted-text"></span>
@@ -139,9 +147,9 @@
           <input id="cfg-file" type="text" placeholder="tablero-tareas.json" value="tablero-tareas.json" spellcheck="false" autocomplete="off" />
         </label>
         <label class="field">
-          <span>Token personal de solo lectura (Fine-grained PAT)</span>
+          <span>Token personal de GitHub (Fine-grained PAT)</span>
           <input id="cfg-token" type="password" placeholder="github_pat_..." spellcheck="false" autocomplete="new-password" />
-          <small class="field-hint">Solo necesita permiso <strong>Contents: Read-only</strong> sobre ese único repositorio privado.</small>
+          <small class="field-hint">Limitado solo a ese repo privado: <strong>Contents: Read-only</strong> para consultar y copiar; <strong>Contents: Read and write</strong> para activar <strong>🚀 Enviar a Starky</strong>.</small>
         </label>
         <div class="settings-actions">
           <button id="btn-save-sync" type="submit" class="btn-primary">💾 Guardar y sincronizar</button>
@@ -167,20 +175,23 @@
     </div>
   </div>
 
-  <!-- Barra de cambios locales -->
+  <!-- Barra de cambios locales / envío directo -->
   <div id="sync-bar" class="sync-bar hidden">
     <div class="sync-bar-info">
       <span class="pill primary" id="sync-count-badge">0 cambios</span>
-      <span class="sync-bar-txt">Guardados en este navegador (cópialos para actualizar tu vault)</span>
+      <span id="sync-bar-txt" class="sync-bar-txt">Listos para enviar directo al VPS o copiar para Starky</span>
     </div>
     <div class="sync-bar-btns">
-      <button id="btn-copy-starky" type="button" class="btn-primary">📋 Copiar orden para Starky</button>
-      <button id="btn-clear-overrides" type="button" class="icon-btn" title="Borrar cambios temporales del visor">↺ Restaurar</button>
+      <button id="btn-send-starky" type="button" class="btn-primary">🚀 Enviar a Starky</button>
+      <button id="btn-retry-queue" type="button" class="btn-primary hidden">📶 Reintentar cola</button>
+      <button id="btn-copy-starky" type="button" class="icon-btn">📋 Copiar orden</button>
+      <button id="btn-clear-overrides" type="button" class="icon-btn" title="Descartar cambios temporales del visor">↺ Restaurar</button>
     </div>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+  <script src="./sync-inbox.js" defer></script>
   <script src="./app.js" defer></script>
 </body>
 </html>
